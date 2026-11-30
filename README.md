@@ -42,6 +42,12 @@ Writes `<stem>.speakers.json` (mapping, similarities, talk time, utterances, wor
 total cosine). Clusters left over, such as a guest, a TV or a voice assistant, become `unknown-1`, `unknown-2`.
 A cluster whose best similarity is under `--min-cos` stays unknown.
 
+## Large voice pools
+
+The enrolled pool can be much larger than the number of people in one recording (since 2026-11-30):
+- diarization gets only the speaker counts you pass (it used to assume at least one speaker per enrolled voice);
+- names are assigned by Hungarian assignment (scipy) rather than by trying every permutation.
+
 ## Uneven levels
 
 When the gain changed part-way through, or one person sat nearer the phone, levels are evened out first.
