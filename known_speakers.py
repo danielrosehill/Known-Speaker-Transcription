@@ -58,9 +58,17 @@ def decode(audio: bytes, normalize: bool):
     """Any format -> 16 kHz mono float32, optionally levelled with dynaudnorm."""
     import numpy as np
     af = ["-af", "dynaudnorm=f=250:g=15:p=0.9"] if normalize else []
-    p = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", *af, "-ac", "1", "-ar", str(SR),
-                        "-f", "f32le", "pipe:1"], input=audio, capture_output=True, check=True)
-    return np.frombuffer(p.stdout, dtype=np.float32).copy()
+    # From a temp file, not stdin: an MP4/M4A with its index (moov atom) at the end cannot be decoded from a
+    # pipe and ffmpeg returns no samples, which pyannote then rejects as a bad waveform (2026-11-30).
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(audio)
+        f.flush()
+        p = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", f.name, *af, "-ac", "1", "-ar", str(SR),
+                            "-f", "f32le", "pipe:1"], capture_output=True)
+    y = np.frombuffer(p.stdout, dtype=np.float32).copy()
+    if p.returncode or len(y) < SR // 10:
+        raise ValueError(f"could not decode audio (ffmpeg exit {p.returncode}): {p.stderr.decode(errors='replace')[-300:]}")
+    return y
 
 
 def level_turns(y, labels):
@@ -220,8 +228,10 @@ def speakers_remote(audio: bytes, voiceprints, normalize: bool, min_speakers: in
     y = decode(audio, normalize)
     wav = {"waveform": torch.from_numpy(y)[None], "sample_rate": SR}
     pipe = Pipeline.from_pretrained(DIAR, token=tok).to(dev)
+    # The enrolled pool is not the cast of this recording: a pool of 30 known voices says nothing about how many
+    # speak here, so only the caller's hints are passed on (before 2026-11-30, min_speakers defaulted to the pool size).
     kw = {"num_speakers": num_speakers} if num_speakers else {
-        "min_speakers": min_speakers or len(names), **({"max_speakers": max_speakers} if max_speakers else {})}
+        **({"min_speakers": min_speakers} if min_speakers else {}), **({"max_speakers": max_speakers} if max_speakers else {})}
     res = pipe(wav, **kw)
     dia = getattr(res, "exclusive_speaker_diarization", None) or getattr(res, "speaker_diarization", res)
     labels = sorted(dia.labels())
@@ -238,14 +248,12 @@ def speakers_remote(audio: bytes, voiceprints, normalize: bool, min_speakers: in
         emb[s] = unit(np.mean(unit(np.array(es)), axis=0)) if es else None
     S = np.array([[float(emb[s] @ c) if emb[s] is not None else -1.0 for c in cent] for s in labels])
 
-    # Each enrolled name goes to at most one cluster (best total similarity); extra clusters (a third person,
-    # a TV, a voice assistant) stay "unknown-N" unless above min_cos AND clearly closer to one name.
+    # Each enrolled name goes to at most one cluster (best total similarity, Hungarian assignment, so a pool of
+    # dozens of voices stays fast); extra clusters (a third person, a TV, a voice assistant) and clusters whose
+    # best match is under min_cos stay "unknown-N".
+    from scipy.optimize import linear_sum_assignment
     mapping = {}
-    k = min(len(labels), len(names))
-    best = max(((rows, cols) for rows in itertools.combinations(range(len(labels)), k)
-                for cols in itertools.permutations(range(len(names)), k)),
-               key=lambda rc: sum(S[i, j] for i, j in zip(*rc)))
-    for i, j in zip(*best):
+    for i, j in zip(*linear_sum_assignment(-S)) if len(labels) and len(names) else []:
         if S[i, j] >= min_cos:
             mapping[labels[i]] = names[j]
     n_unk = 0
