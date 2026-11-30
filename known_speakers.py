@@ -222,6 +222,7 @@ def speakers_remote(audio: bytes, voiceprints, normalize: bool, min_speakers: in
                     max_speakers: int | None, num_speakers: int | None, min_cos: float) -> dict:
     import numpy as np, torch
     from pyannote.audio import Pipeline, Model, Inference
+    from pyannote.core import Segment
     tok = os.environ["HF_TOKEN"]
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     names, cent, vcfg = load_voiceprints(voiceprints, tok)
@@ -241,6 +242,7 @@ def speakers_remote(audio: bytes, voiceprints, normalize: bool, min_speakers: in
     for s in labels:
         es = []
         for t, _, l in dia.itertracks(yield_label=True):
+            t = Segment(t.start, min(t.end, len(y) / SR))  # diarization can overshoot the end; crop would raise
             if l == s and t.duration >= 1.0:
                 e = np.asarray(inf.crop(wav, t)).ravel()
                 if np.all(np.isfinite(e)):
